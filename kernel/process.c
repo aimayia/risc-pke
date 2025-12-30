@@ -12,12 +12,22 @@
 #include "process.h"
 #include "elf.h"
 #include "string.h"
-
+#include "vmm.h"
+#include "pmm.h"
+#include "memlayout.h"
+#include "sched.h"
 #include "spike_interface/spike_utils.h"
 
 //Two functions defined in kernel/usertrap.S
 extern char smode_trap_vector[];
-extern void return_to_user(trapframe*);
+extern void return_to_user(trapframe *, uint64 satp);
+
+// trap_sec_start points to the beginning of S-mode trap segment (i.e., the entry point
+// of S-mode trap vector).
+extern char trap_sec_start[];
+
+// process pool. added @lab3_1
+process procs[NPROC];
 
 // current points to the currently running user-mode application.
 process* current = NULL;
@@ -36,7 +46,8 @@ void switch_to(process* proc) {
 
   // set up trapframe values (in process structure) that smode_trap_vector will need when
   // the process next re-enters the kernel.
-  proc->trapframe->kernel_sp = proc->kstack;  // process's kernel stack
+  proc->trapframe->kernel_sp = proc->kstack;      // process's kernel stack
+  proc->trapframe->kernel_satp = read_csr(satp);  // kernel page table
   proc->trapframe->kernel_trap = (uint64)smode_trap_handler;
 
   // SSTATUS_SPP and SSTATUS_SPIE are defined in kernel/riscv.h
@@ -51,6 +62,191 @@ void switch_to(process* proc) {
   // set S Exception Program Counter (sepc register) to the elf entry pc.
   write_csr(sepc, proc->trapframe->epc);
 
+  // make user page table. macro MAKE_SATP is defined in kernel/riscv.h. added @lab2_1
+  uint64 user_satp = MAKE_SATP(proc->pagetable);
+
   // return_to_user() is defined in kernel/strap_vector.S. switch to user mode with sret.
-  return_to_user(proc->trapframe);
+  // note, return_to_user takes two parameters @ and after lab2_1.
+  return_to_user(proc->trapframe, user_satp);
+}
+
+//
+// initialize process pool (the procs[] array). added @lab3_1
+//
+void init_proc_pool() {
+  memset( procs, 0, sizeof(process)*NPROC );
+
+  for (int i = 0; i < NPROC; ++i) {
+    procs[i].status = FREE;
+    procs[i].pid = i;
+  }
+}
+
+//
+// allocate an empty process, init its vm space. returns the pointer to
+// process strcuture. added @lab3_1
+//
+process* alloc_process() {
+  // locate the first usable process structure
+  int i;
+
+  for( i=0; i<NPROC; i++ )
+    if( procs[i].status == FREE ) break;
+
+  if( i>=NPROC ){
+    panic( "cannot find any free process structure.\n" );
+    return 0;
+  }
+
+  // init proc[i]'s vm space
+  procs[i].trapframe = (trapframe *)alloc_page();  //trapframe, used to save context
+  memset(procs[i].trapframe, 0, sizeof(trapframe));
+
+  // page directory
+  procs[i].pagetable = (pagetable_t)alloc_page();
+  memset((void *)procs[i].pagetable, 0, PGSIZE);
+
+  procs[i].kstack = (uint64)alloc_page() + PGSIZE;   //user kernel stack top
+  uint64 user_stack = (uint64)alloc_page();       //phisical address of user stack bottom
+  procs[i].trapframe->regs.sp = USER_STACK_TOP;  //virtual address of user stack top
+
+  // allocates a page to record memory regions (segments)
+  procs[i].mapped_info = (mapped_region*)alloc_page();
+  memset( procs[i].mapped_info, 0, PGSIZE );
+
+  // map user stack in userspace
+  user_vm_map((pagetable_t)procs[i].pagetable, USER_STACK_TOP - PGSIZE, PGSIZE,
+    user_stack, prot_to_type(PROT_WRITE | PROT_READ, 1));
+  procs[i].mapped_info[STACK_SEGMENT].va = USER_STACK_TOP - PGSIZE;
+  procs[i].mapped_info[STACK_SEGMENT].npages = 1;
+  procs[i].mapped_info[STACK_SEGMENT].seg_type = STACK_SEGMENT;
+
+  // map trapframe in user space (direct mapping as in kernel space).
+  user_vm_map((pagetable_t)procs[i].pagetable, (uint64)procs[i].trapframe, PGSIZE,
+    (uint64)procs[i].trapframe, prot_to_type(PROT_WRITE | PROT_READ, 0));
+  procs[i].mapped_info[CONTEXT_SEGMENT].va = (uint64)procs[i].trapframe;
+  procs[i].mapped_info[CONTEXT_SEGMENT].npages = 1;
+  procs[i].mapped_info[CONTEXT_SEGMENT].seg_type = CONTEXT_SEGMENT;
+
+  // map S-mode trap vector section in user space (direct mapping as in kernel space)
+  // we assume that the size of usertrap.S is smaller than a page.
+  user_vm_map((pagetable_t)procs[i].pagetable, (uint64)trap_sec_start, PGSIZE,
+    (uint64)trap_sec_start, prot_to_type(PROT_READ | PROT_EXEC, 0));
+  procs[i].mapped_info[SYSTEM_SEGMENT].va = (uint64)trap_sec_start;
+  procs[i].mapped_info[SYSTEM_SEGMENT].npages = 1;
+  procs[i].mapped_info[SYSTEM_SEGMENT].seg_type = SYSTEM_SEGMENT;
+
+  sprint("in alloc_proc. user frame 0x%lx, user stack 0x%lx, user kstack 0x%lx \n",
+    procs[i].trapframe, procs[i].trapframe->regs.sp, procs[i].kstack);
+
+  // initialize the process's heap manager
+  procs[i].user_heap.heap_top = USER_FREE_ADDRESS_START;
+  procs[i].user_heap.heap_bottom = USER_FREE_ADDRESS_START;
+  procs[i].user_heap.free_pages_count = 0;
+
+  // map user heap in userspace
+  procs[i].mapped_info[HEAP_SEGMENT].va = USER_FREE_ADDRESS_START;
+  procs[i].mapped_info[HEAP_SEGMENT].npages = 0;  // no pages are mapped to heap yet.
+  procs[i].mapped_info[HEAP_SEGMENT].seg_type = HEAP_SEGMENT;
+
+  procs[i].total_mapped_region = 4;
+
+  // return after initialization.
+  return &procs[i];
+}
+
+//
+// reclaim a process. added @lab3_1
+//
+int free_process( process* proc ) {
+  // we set the status to ZOMBIE, but cannot destruct its vm space immediately.
+  // since proc can be current process, and its user kernel stack is currently in use!
+  // but for proxy kernel, it (memory leaking) may NOT be a really serious issue,
+  // as it is different from regular OS, which needs to run 7x24.
+  proc->status = ZOMBIE;
+
+  return 0;
+}
+
+//
+// implements fork syscal in kernel. added @lab3_1
+// basic idea here is to first allocate an empty process (child), then duplicate the
+// context and data segments of parent process to the child, and lastly, map other
+// segments (code, system) of the parent to child. the stack segment remains unchanged
+// for the child.
+//
+int do_fork( process* parent)
+{
+  sprint( "will fork a child from parent %d.\n", parent->pid );
+  process* child = alloc_process();
+
+  for( int i=0; i<parent->total_mapped_region; i++ ){
+    switch( parent->mapped_info[i].seg_type ){
+      case CONTEXT_SEGMENT:
+        *child->trapframe = *parent->trapframe;
+        break;
+      case STACK_SEGMENT:
+        memcpy( (void*)lookup_pa(child->pagetable, child->mapped_info[STACK_SEGMENT].va),
+          (void*)lookup_pa(parent->pagetable, parent->mapped_info[i].va), PGSIZE );
+        break;
+      case HEAP_SEGMENT:;  // 关键修复：标签后加空语句（分号）
+        // 1. 修复标签后直接声明变量的编译错误
+        int free_block_filter[MAX_HEAP_PAGES];
+        memset(free_block_filter, 0, MAX_HEAP_PAGES);
+        uint64 heap_bottom = parent->user_heap.heap_bottom;
+        
+        // 2. 修复内层循环变量重定义（i→j）
+        for (int j = 0; j < parent->user_heap.free_pages_count; j++) {
+          int index = (parent->user_heap.free_pages_address[j] - heap_bottom) / PGSIZE;
+          free_block_filter[index] = 1;
+        }
+
+        // 3. 修复current误用（current→parent）
+        for (uint64 heap_block = parent->user_heap.heap_bottom;
+             heap_block < parent->user_heap.heap_top; heap_block += PGSIZE) {
+          if (free_block_filter[(heap_block - heap_bottom) / PGSIZE])
+            continue;
+
+          void* child_pa = alloc_page();
+          memcpy(child_pa, (void*)lookup_pa(parent->pagetable, heap_block), PGSIZE);
+          user_vm_map((pagetable_t)child->pagetable, heap_block, PGSIZE, (uint64)child_pa,
+                      prot_to_type(PROT_WRITE | PROT_READ, 1));
+        }
+
+        child->mapped_info[HEAP_SEGMENT].npages = parent->mapped_info[HEAP_SEGMENT].npages;
+        memcpy((void*)&child->user_heap, (void*)&parent->user_heap, sizeof(parent->user_heap));
+        break;
+      case CODE_SEGMENT:
+        // 先注释panic，后续实现代码段映射（否则运行时会崩溃）
+        // panic( "You need to implement the code segment mapping of child in lab3_1.\n" );
+        
+        // 实现代码段映射（关键：共享父进程物理页，不拷贝）
+        for(int j=0; j<parent->mapped_info[i].npages; j++)
+        {
+          // 获取父进程代码段的物理地址
+          uint64 parent_pa = lookup_pa(parent->pagetable, parent->mapped_info[i].va + j*PGSIZE);
+          // 子进程虚拟地址映射到父进程物理地址（只读可执行）
+          user_vm_map((pagetable_t)child->pagetable, 
+                      parent->mapped_info[i].va + j*PGSIZE, 
+                      PGSIZE, 
+                      parent_pa, 
+                      prot_to_type(PROT_READ | PROT_EXEC, 1));
+        }
+
+        // 保留原有注册逻辑
+        child->mapped_info[child->total_mapped_region].va = parent->mapped_info[i].va;
+        child->mapped_info[child->total_mapped_region].npages =
+          parent->mapped_info[i].npages;
+        child->mapped_info[child->total_mapped_region].seg_type = CODE_SEGMENT;
+        child->total_mapped_region++;
+        break;
+    }
+  }
+
+  child->status = READY;
+  child->trapframe->regs.a0 = 0;
+  child->parent = parent;
+  insert_to_ready_queue( child );
+
+  return child->pid;
 }
