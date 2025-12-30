@@ -191,19 +191,8 @@ void user_vm_unmap(pagetable_t page_dir, uint64 va, uint64 size, int free) {
   // to make user/app_naive_malloc to behave correctly.
   //panic( "You have to implement user_vm_unmap to free pages using naive_free in lab2_2.\n" );
 
-  pte_t *pte;
-  if ((va % PGSHIFT) != 0) panic("uvmunmap: not aligned");
-  for (uint64 a = va;a < va + size;a += PGSHIFT)
-  {
-    if ((pte = page_walk(page_dir,a,0)) == 0) panic("uvmunmap: walk");
-    if ((*pte & PTE_V) == 0) panic("uvmunmap: not mapped");
-    if (PTE_FLAGS(*pte) == PTE_V) panic("uvmunmap: not a leaf");
-    if (free)
-    {
-        uint64 pa = PTE2PA(*pte);
-        free_page((void *)pa);
-    }
-    *pte = 0; 
-  }
+  pte_t* PTE = page_walk(page_dir,va,0);
+  free_page((void*)((*PTE >> 10)<<12));
+  *PTE &= (~PTE_V);
 
 }
